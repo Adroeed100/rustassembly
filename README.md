@@ -1,133 +1,195 @@
-# WASM Integrity Verification Toolkit
+# WASM Supply-Chain Attestation Toolkit
 
-> **Phase 1** of a supply-chain attestation project for sandboxed, portable defense software modules.
+A complete supply-chain security toolkit for WebAssembly modules — covering integrity, authenticity, and runtime policy enforcement.
+
+| Phase | Capability | Status |
+|---|---|---|
+| **Phase 1** | Integrity — SHA-256 hashing confirms a module wasn't altered | ✅ Complete |
+| **Phase 2** | Authenticity — Ed25519 signing confirms who produced the module | ✅ Complete |
+| **Phase 3** | Enforcement — Wasmtime sandbox only runs fully verified modules | ✅ Complete |
+
+---
 
 ## What This Does
 
-This toolkit provides **integrity checking** for WebAssembly (WASM) modules. It allows a developer to:
+This toolkit lets a **developer** publish a `.wasm` module alongside a cryptographic manifest, and lets a **consumer** verify and safely execute it:
 
-1. **Publish** a `.wasm` module alongside a cryptographic hash manifest
-2. **Verify** — on the consumer side — that the downloaded `.wasm` file matches the original hash before loading or executing it
+1. **`keygen`** — Generate an Ed25519 keypair (developer, once)
+2. **`hash-gen`** — Compute SHA-256 hash + sign with private key → `manifest.json`
+3. **`hash-verify`** — Re-hash the file + verify the signature against the manifest
+4. **`wasm-runner`** — Policy enforcer: only loads a module into Wasmtime **after** all checks pass
 
-### What It Does NOT Do (Yet)
+### What This Does NOT Do
 
-This is **integrity only**, not authenticity. It confirms a `.wasm` file **wasn't altered or corrupted** in transit, but it does **not** confirm **who created** the file. There is no signing, no public/private key infrastructure, and no certificate chain.
+- No certificate chains or PKI — the verifying key is embedded in the manifest directly
+- No encrypted storage of the signing key — keep `signing.key` secret yourself
+- No network distribution of manifests — this is local verification only
 
-> Cryptographic signing (Ed25519 or similar) will be layered on top in **Phase 2** to add authenticity verification.
+---
 
 ## Why WASM?
 
 | Property | Benefit |
 |---|---|
-| **Portability** | The same `.wasm` module runs identically across platforms (Linux, macOS, Windows, embedded) — no recompilation needed |
-| **Sandboxing** | WASM runs in an isolated runtime (e.g., Wasmtime), not directly on the host OS. A compromised module can't escape the sandbox |
-| **Determinism** | Bit-identical output from the same source, making hash-based integrity verification reliable |
+| **Portability** | The same `.wasm` runs identically on Linux, macOS, Windows, embedded — no recompilation |
+| **Sandboxing** | Wasmtime runs WASM in an isolated sandbox; a compromised module can't access the host OS |
+| **Determinism** | Bit-identical builds from the same source make hash verification reliable |
 
-These properties make WASM ideal for distributing defense software modules where supply-chain integrity is critical.
+---
 
 ## Project Structure
 
 ```
 rustassembly/
 ├── Cargo.toml              # Workspace root
-├── core/                   # Shared library — Manifest type + SHA-256 hashing
+├── core/                   # Shared library: Manifest + SHA-256 + Ed25519 helpers
 │   └── src/lib.rs
-├── hash-gen/               # CLI tool — generates integrity manifests
+├── keygen/                 # CLI: generate Ed25519 keypair
 │   └── src/main.rs
-├── hash-verify/            # CLI tool — verifies .wasm against manifests
+├── hash-gen/               # CLI: hash + sign → manifest.json
 │   └── src/main.rs
-├── sample-module/          # Trivial WASM module (the artifact being protected)
+├── hash-verify/            # CLI: verify integrity + authenticity
+│   └── src/main.rs
+├── wasm-runner/            # CLI (Phase 3): policy enforcer + Wasmtime sandbox executor
+│   └── src/main.rs
+├── sample-module/          # Trivial WASM artifact (add, multiply, abs_val)
 │   └── src/lib.rs
-├── tests/                  # Integration tests
+├── tests/
 │   └── integration_tests.rs
 ├── scripts/
-│   └── build-sample.sh     # One-command build + hash generation
+│   └── build-sample.sh     # Full 3-phase demo in one command
 └── README.md
 ```
 
-## Quick Start
+---
 
-### Prerequisites
-
-- Rust toolchain (`rustup` + `cargo`)
-- The `wasm32-unknown-unknown` target (the build script installs it automatically)
-
-### 1. Build the Sample Module and Generate Its Manifest
+## Quick Start — Full Demo
 
 ```bash
 chmod +x scripts/build-sample.sh
 ./scripts/build-sample.sh
 ```
 
-This will:
-- Install the `wasm32-unknown-unknown` target if needed
-- Compile `sample-module` to `target/wasm32-unknown-unknown/release/sample_module.wasm`
-- Generate an integrity manifest at `target/sample_module_manifest.json`
+This runs all 7 steps automatically:
+1. Installs the `wasm32-unknown-unknown` target
+2. Compiles `sample-module` → `.wasm`
+3. Builds all native binaries
+4. Generates an Ed25519 keypair (`keygen`)
+5. Computes hash + signs manifest (`hash-gen --signing-key`)
+6. Verifies integrity + authenticity (`hash-verify`)
+7. Runs in Wasmtime sandbox via policy enforcer (`wasm-runner --require-signature`)
 
-### 2. Verify the Module
-
-```bash
-cargo run --release --bin hash-verify -- \
-  --wasm target/wasm32-unknown-unknown/release/sample_module.wasm \
-  --manifest target/sample_module_manifest.json
-```
-
-Expected output:
-```
-  ✅  PASS: Hash matches — WASM module integrity confirmed.
-```
-
-### 3. Simulate Tampering (to see FAIL)
-
-```bash
-# Corrupt the .wasm file
-cp target/wasm32-unknown-unknown/release/sample_module.wasm /tmp/tampered.wasm
-printf '\xff' | dd of=/tmp/tampered.wasm bs=1 seek=10 count=1 conv=notrunc 2>/dev/null
-
-# Verify the tampered file against the original manifest
-cargo run --release --bin hash-verify -- \
-  --wasm /tmp/tampered.wasm \
-  --manifest target/sample_module_manifest.json
-```
-
-Expected output:
-```
-  ❌  FAIL: Hash mismatch — module may have been altered or corrupted.
-
-  Expected (from manifest): <original hash>
-  Computed (from file):     <different hash>
-```
+---
 
 ## Manual CLI Usage
 
-### hash-gen
+### Step 1 — Generate Keypair (`keygen`)
 
 ```bash
-cargo run --release --bin hash-gen -- \
-  --wasm <path/to/module.wasm> \
-  --output <manifest_path.json> \
-  [--name <module-name>]
+cargo run --release -p keygen -- --output-dir ./keys
+```
+
+Produces:
+- `./keys/signing.key` — **PRIVATE** — 32-byte Ed25519 seed, hex-encoded. **Never share this.**
+- `./keys/verifying.key` — **PUBLIC** — embedded in manifests so consumers can verify signatures
+
+---
+
+### Step 2 — Hash + Sign (`hash-gen`)
+
+**Phase 1 only (integrity, no signing):**
+```bash
+cargo run --release -p hash-gen -- \
+  --wasm target/wasm32-unknown-unknown/release/sample_module.wasm \
+  --output manifest.json
+```
+
+**Phase 1 + 2 (integrity + authenticity):**
+```bash
+cargo run --release -p hash-gen -- \
+  --wasm target/wasm32-unknown-unknown/release/sample_module.wasm \
+  --output manifest.json \
+  --signing-key ./keys/signing.key
 ```
 
 | Flag | Description |
 |---|---|
 | `--wasm` | Path to the `.wasm` file to hash |
 | `--output` | Where to write the manifest JSON |
-| `--name` | (Optional) Module name; defaults to the `.wasm` filename |
+| `--name` | (Optional) Module name; defaults to the filename stem |
+| `--signing-key` | (Optional) Path to `signing.key` from `keygen`; enables Phase 2 |
 
-### hash-verify
+---
+
+### Step 3 — Verify (`hash-verify`)
 
 ```bash
-cargo run --release --bin hash-verify -- \
-  --wasm <path/to/module.wasm> \
-  --manifest <manifest_path.json>
+cargo run --release -p hash-verify -- \
+  --wasm target/wasm32-unknown-unknown/release/sample_module.wasm \
+  --manifest manifest.json
+```
+
+- If the manifest **has** a signature: verifies both hash AND signature
+- If the manifest has **no** signature: verifies hash only (Phase 1 mode)
+- Exit code `0` = all checks passed, non-zero = any check failed
+
+---
+
+### Step 4 — Run in Sandbox (`wasm-runner`) — Phase 3
+
+```bash
+cargo run --release -p wasm-runner -- \
+  --wasm target/wasm32-unknown-unknown/release/sample_module.wasm \
+  --manifest manifest.json \
+  --require-signature
 ```
 
 | Flag | Description |
 |---|---|
-| `--wasm` | Path to the `.wasm` file to verify |
-| `--manifest` | Path to the manifest JSON to verify against |
-| Exit code | `0` = PASS, non-zero = FAIL |
+| `--wasm` | Path to the `.wasm` file |
+| `--manifest` | Path to the manifest JSON |
+| `--require-signature` | Deny execution if manifest has no Ed25519 signature |
+
+**On AUTHORIZED** (all checks pass):
+```
+  🔓 POLICY: Execution AUTHORIZED
+     All verification checks passed.
+     Loading module into isolated Wasmtime sandbox...
+
+    add(5, 3)      = 8   (expected: 8)
+    multiply(7, 6) = 42  (expected: 42)
+    abs_val(-99)   = 99  (expected: 99)
+
+  ✅ Execution complete. The host system was NOT directly accessed.
+```
+
+**On DENIED** (any check fails):
+```
+  🚫 POLICY: Execution DENIED
+     Verification failed — module will NOT be loaded.
+
+  Reason: SHA-256 hash mismatch — module may have been altered or corrupted.
+```
+
+**The WASM module is never instantiated on DENIED** — it is loaded into Wasmtime only after all policy gates pass.
+
+---
+
+### Simulate Tampering
+
+```bash
+# Copy the module and flip a byte
+cp target/wasm32-unknown-unknown/release/sample_module.wasm /tmp/tampered.wasm
+printf '\xff' | dd of=/tmp/tampered.wasm bs=1 seek=10 count=1 conv=notrunc 2>/dev/null
+
+# The enforcer will DENY execution
+cargo run --release -p wasm-runner -- \
+  --wasm /tmp/tampered.wasm \
+  --manifest target/sample_module_manifest.json \
+  --require-signature
+```
+
+---
 
 ## Manifest Format
 
@@ -135,56 +197,86 @@ cargo run --release --bin hash-verify -- \
 {
   "module_name": "sample-module",
   "hash_algorithm": "SHA-256",
-  "hash": "a1b2c3d4e5f6...  (64 hex chars)",
-  "build_timestamp": "2026-10-15T09:00:00+00:00",
-  "rust_toolchain_version": "rustc 1.98.1 (...)",
+  "hash": "bb58cfc7db3b...  (64 hex chars)",
+  "build_timestamp": "2026-10-29T03:48:04Z",
+  "rust_toolchain_version": "rustc 1.98.1 (48a229cea 2026-09-01)",
   "wasm_target": "wasm32-unknown-unknown",
-  "git_commit": "abc123def456..."
+  "git_commit": "7f63593ace0c...",
+  "signature": "c70698c9c51c...  (128 hex chars, Ed25519)",
+  "signer_public_key": "f8ca0297749c...  (64 hex chars, Ed25519)"
 }
 ```
+
+Phase 1 manifests have `"signature": null` and `"signer_public_key": null`.
+
+---
 
 ## Running Tests
 
 ```bash
-# Unit tests (core library)
-cargo test --lib
+# Unit tests — core library (hashing, signing, hex helpers)
+cargo test --release -p wasm-integrity-core
 
-# Integration tests (end-to-end generate + verify + tamper scenarios)
-cargo test --test integration_tests --release
+# Integration tests — end-to-end CLI tests (Phase 1 + Phase 2)
+cargo test --release --test integration_tests
 
 # All tests
-cargo test --release
+cargo test --release --workspace
 ```
 
-The integration tests cover:
-1. ✅ Generate a hash and verify it — should PASS
-2. ❌ Tamper with the `.wasm` file (flip a byte) — should FAIL
-3. ❌ Tamper with the manifest hash field — should FAIL
-4. 🔍 Validate the manifest JSON structure and field types
+### Test coverage
+
+| Test | What it verifies |
+|---|---|
+| `test_generate_and_verify_pass` | Hash round-trip PASS |
+| `test_tampered_wasm_file_fails` | Flipped byte → FAIL |
+| `test_tampered_manifest_hash_fails` | Zeroed hash → FAIL |
+| `test_manifest_json_structure` | All fields present and correctly typed |
+| `test_phase2_sign_and_verify_pass` | Signed manifest → PASS both checks |
+| `test_phase2_tampered_wasm_fails_integrity` | Tampered .wasm with signed manifest → FAIL |
+| `test_phase2_wrong_public_key_in_manifest_fails` | Wrong public key → signature FAIL |
+| `test_phase2_tampered_signature_in_manifest_fails` | Zeroed signature → FAIL |
+| `test_keygen_binary_produces_valid_key_files` | keygen writes 32-byte hex key files |
+
+---
 
 ## Dependencies
 
-| Crate | Purpose |
-|---|---|
-| `sha2` | SHA-256 hash computation |
-| `serde` / `serde_json` | Manifest serialization/deserialization |
-| `clap` | CLI argument parsing |
-| `anyhow` | Error handling |
-| `chrono` | RFC 3339 timestamps |
-
-No `unsafe` code is used in the CLI tools. Dependencies are kept minimal intentionally.
-
-## Roadmap
-
-This is **Phase 1** of a larger supply-chain attestation project:
-
-| Phase | Focus | Status |
+| Crate | Used by | Purpose |
 |---|---|---|
-| **Phase 1** | Integrity (SHA-256 hashing) | ✅ This project |
-| **Phase 2** | Authenticity (cryptographic signing, e.g. Ed25519) | 🔜 Planned |
-| Phase 3 | Runtime policy enforcement | 📋 Future |
+| `sha2` | core | SHA-256 hashing |
+| `ed25519-dalek` | core, keygen | Ed25519 key generation, signing, verification |
+| `rand` | core, keygen | Cryptographically secure random source for key generation |
+| `serde` / `serde_json` | core, all CLIs | Manifest JSON serialization |
+| `clap` | all CLIs | CLI argument parsing |
+| `anyhow` | all | Error handling |
+| `chrono` | hash-gen | RFC 3339 timestamps |
+| `wasmtime` | wasm-runner | WASM sandbox runtime (Phase 3) |
 
-Phase 2 will add digital signatures so that consumers can verify not just that a module is unaltered, but that it was **signed by a trusted developer**. The manifest format is designed to be extended with signature fields without breaking backward compatibility.
+No `unsafe` code in any CLI tool. `sample-module` uses `#[no_mangle] pub extern "C"` for clean WASM exports without `wasm-bindgen`.
+
+---
+
+## Security Model
+
+```
+Developer side                      Consumer side
+─────────────                       ─────────────
+signing.key (SECRET)                verifying.key (from manifest)
+     │                                     │
+     ▼                                     ▼
+hash-gen ──── manifest.json ────► hash-verify
+  • SHA-256                          • Re-hash file
+  • Ed25519 sign                     • Verify signature
+     │                                     │
+     ▼                                     ▼
+.wasm file ──────────────────────► wasm-runner
+                                     • Policy check
+                                     • AUTHORIZED? → Wasmtime sandbox
+                                     • DENIED?     → Refuse, never load
+```
+
+---
 
 ## License
 

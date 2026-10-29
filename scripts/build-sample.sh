@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 #
-# build-sample.sh — Build the sample WASM module and demonstrate the full
-# Phase 1 (integrity) + Phase 2 (authenticity) workflow.
+# build-sample.sh — Full demo of all three phases:
+#
+#   Phase 1 — Integrity:   SHA-256 hash generation + verification
+#   Phase 2 — Authenticity: Ed25519 signing + signature verification
+#   Phase 3 — Enforcement:  Policy-gated Wasmtime sandbox execution
 #
 # Steps:
 #   1. Ensure the wasm32-unknown-unknown target is installed
 #   2. Build sample-module to .wasm
-#   3. Generate Ed25519 keypair (Phase 2)
-#   4. Run hash-gen with signing key — produces a signed manifest
-#   5. Run hash-verify to confirm the full verification passes
+#   3. Build all native binaries
+#   4. Generate Ed25519 keypair (keygen)
+#   5. Hash + sign the manifest (hash-gen --signing-key)
+#   6. Verify integrity + authenticity (hash-verify)
+#   7. Run in Wasmtime sandbox via policy enforcer (wasm-runner)
 
 set -euo pipefail
 
@@ -20,18 +25,18 @@ KEYS_DIR="$PROJECT_ROOT/target/keys"
 MANIFEST_FILE="$PROJECT_ROOT/target/sample_module_manifest.json"
 
 echo "============================================================"
-echo "  WASM Integrity Verification — Full Build Demo"
-echo "  (Phase 1: Integrity + Phase 2: Authenticity)"
+echo "  WASM Supply-Chain Attestation — Full Demo"
+echo "  Phase 1: Integrity | Phase 2: Authenticity | Phase 3: Enforcement"
 echo "============================================================"
 echo
 
 # Step 1: Ensure WASM target is installed
-echo "[1/5] Ensuring $WASM_TARGET target is installed..."
+echo "[1/7] Ensuring $WASM_TARGET target is installed..."
 rustup target add "$WASM_TARGET"
 echo
 
 # Step 2: Build sample-module to WASM
-echo "[2/5] Building sample-module for $WASM_TARGET (release)..."
+echo "[2/7] Building sample-module for $WASM_TARGET (release)..."
 cargo build \
     --manifest-path "$PROJECT_ROOT/sample-module/Cargo.toml" \
     --target "$WASM_TARGET" \
@@ -43,55 +48,54 @@ if [ ! -f "$WASM_FILE" ]; then
 fi
 
 WASM_SIZE=$(wc -c < "$WASM_FILE" | tr -d ' ')
-echo "  Built: $WASM_FILE"
-echo "  Size:  $WASM_SIZE bytes"
+echo "  Built: $WASM_FILE ($WASM_SIZE bytes)"
 echo
 
 # Step 3: Build all native binaries
-echo "[3/5] Building native binaries (keygen, hash-gen, hash-verify)..."
-cargo build --release -p keygen -p hash-gen -p hash-verify
+echo "[3/7] Building native binaries (keygen, hash-gen, hash-verify, wasm-runner)..."
+cargo build --release -p keygen -p hash-gen -p hash-verify -p wasm-runner
 echo
 
-# Step 4: Generate Ed25519 keypair (Phase 2)
-echo "[4/5] Generating Ed25519 keypair for signing..."
+# Step 4: Generate Ed25519 keypair
+echo "[4/7] Generating Ed25519 keypair (Phase 2)..."
 mkdir -p "$KEYS_DIR"
 "$PROJECT_ROOT/target/release/keygen" --output-dir "$KEYS_DIR"
 
-# Step 5: Generate signed manifest with hash-gen
-echo "[5/5] Generating signed integrity manifest..."
+# Step 5: Hash + sign the manifest
+echo "[5/7] Generating signed integrity manifest (Phase 1 + 2)..."
 "$PROJECT_ROOT/target/release/hash-gen" \
     --wasm "$WASM_FILE" \
     --output "$MANIFEST_FILE" \
     --name "sample-module" \
     --signing-key "$KEYS_DIR/signing.key"
 
-echo "============================================================"
-echo "  Build complete! Running verification now..."
-echo "============================================================"
-echo
-
-# Verify immediately as a smoke test
+# Step 6: Verify with hash-verify
+echo "[6/7] Verifying integrity + authenticity (hash-verify)..."
 "$PROJECT_ROOT/target/release/hash-verify" \
     --wasm "$WASM_FILE" \
     --manifest "$MANIFEST_FILE"
 
+# Step 7: Run in sandbox via policy enforcer
+echo "[7/7] Running in Wasmtime sandbox via policy enforcer (Phase 3)..."
+"$PROJECT_ROOT/target/release/wasm-runner" \
+    --wasm "$WASM_FILE" \
+    --manifest "$MANIFEST_FILE" \
+    --require-signature
+
 echo "============================================================"
-echo "  Summary of produced files:"
+echo "  All phases complete!"
 echo ""
-echo "  WASM module:      $WASM_FILE"
-echo "  Signed manifest:  $MANIFEST_FILE"
-echo "  Signing key:      $KEYS_DIR/signing.key  ⚠  KEEP SECRET"
-echo "  Verifying key:    $KEYS_DIR/verifying.key  (embedded in manifest)"
+echo "  Files:"
+echo "    WASM module:     $WASM_FILE"
+echo "    Signed manifest: $MANIFEST_FILE"
+echo "    Signing key:     $KEYS_DIR/signing.key  ⚠  KEEP SECRET"
+echo "    Verifying key:   $KEYS_DIR/verifying.key"
 echo ""
-echo "  To re-verify manually:"
-echo "    cargo run --release -p hash-verify -- \\"
-echo "      --wasm   $WASM_FILE \\"
-echo "      --manifest $MANIFEST_FILE"
-echo ""
-echo "  To simulate tampering:"
+echo "  To simulate a tampered module being DENIED by the enforcer:"
 echo "    cp $WASM_FILE /tmp/tampered.wasm"
 echo "    printf '\\xff' | dd of=/tmp/tampered.wasm bs=1 seek=10 conv=notrunc 2>/dev/null"
-echo "    cargo run --release -p hash-verify -- \\"
+echo "    cargo run --release -p wasm-runner -- \\"
 echo "      --wasm /tmp/tampered.wasm \\"
-echo "      --manifest $MANIFEST_FILE"
+echo "      --manifest $MANIFEST_FILE \\"
+echo "      --require-signature"
 echo "============================================================"

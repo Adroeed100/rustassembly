@@ -5,6 +5,7 @@ members = [
     "hash-verify",
     "keygen",
     "sample-module",
+    "wasm-runner",
 ]
 resolver = "2"
 
