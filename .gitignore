@@ -10,3 +10,6 @@
 # OS files
 .DS_Store
 Thumbs.db
+
+# .txt files
+usernotes.txt

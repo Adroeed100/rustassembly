@@ -1,0 +1,12 @@
+[package]
+name = "keygen"
+version = "0.1.0"
+edition = "2021"
+description = "CLI tool to generate Ed25519 keypairs for WASM module signing (Phase 2)"
+
+[dependencies]
+wasm-integrity-core = { path = "../core" }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"

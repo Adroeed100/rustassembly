@@ -2,14 +2,16 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 use std::process;
-use wasm_integrity_core::{compute_sha256, Manifest};
+use wasm_integrity_core::{compute_sha256, verify_manifest_signature, Manifest};
 
-/// hash-verify: Verify a WASM module's integrity against a manifest.
+/// hash-verify: Verify a WASM module's integrity AND authenticity against a manifest.
 ///
-/// Re-computes the SHA-256 hash of a .wasm file and compares it against
-/// the hash stored in a previously generated manifest. Reports PASS if
-/// the hashes match (integrity confirmed) or FAIL if they don't
-/// (module may have been altered or corrupted).
+/// Always checks integrity (SHA-256 hash). If the manifest contains a signature
+/// from the developer (Phase 2), also verifies authenticity via Ed25519.
+///
+/// Exit codes:
+///   0 — all checks passed
+///   1 — integrity or signature check failed
 #[derive(Parser, Debug)]
 #[command(name = "hash-verify", version, about)]
 struct Cli {
@@ -17,7 +19,7 @@ struct Cli {
     #[arg(long = "wasm")]
     wasm_path: PathBuf,
 
-    /// Path to the manifest JSON file containing the expected hash
+    /// Path to the manifest JSON file (produced by hash-gen)
     #[arg(long = "manifest")]
     manifest_path: PathBuf,
 }
@@ -30,7 +32,6 @@ fn main() -> Result<()> {
     println!("╚══════════════════════════════════════════════════════════════╝");
     println!();
 
-    // Verify input files exist
     if !cli.wasm_path.exists() {
         anyhow::bail!("WASM file not found: {}", cli.wasm_path.display());
     }
@@ -38,35 +39,86 @@ fn main() -> Result<()> {
         anyhow::bail!("Manifest file not found: {}", cli.manifest_path.display());
     }
 
-    // Load manifest
+    // ── Load manifest ─────────────────────────────────────────────────────────
     let manifest_json = std::fs::read_to_string(&cli.manifest_path)
         .with_context(|| format!("Failed to read manifest: {}", cli.manifest_path.display()))?;
     let manifest: Manifest = serde_json::from_str(&manifest_json)
         .context("Failed to parse manifest JSON")?;
 
+    let has_signature = manifest.signature.is_some();
+    let mode = if has_signature {
+        "Phase 2 — Integrity + Authenticity"
+    } else {
+        "Phase 1 — Integrity only (no signature in manifest)"
+    };
+
     println!("  Module:    {}", manifest.module_name);
     println!("  WASM file: {}", cli.wasm_path.display());
     println!("  Manifest:  {}", cli.manifest_path.display());
-    println!("  Algorithm: {}", manifest.hash_algorithm);
+    println!("  Mode:      {}", mode);
     println!();
 
-    // Re-compute hash independently
-    print!("  Computing SHA-256 hash... ");
+    let mut all_passed = true;
+
+    // ── Check 1: Integrity (SHA-256) ──────────────────────────────────────────
+    print!("  [1/{}] Computing SHA-256 hash... ", if has_signature { "2" } else { "1" });
     let computed_hash = compute_sha256(&cli.wasm_path)
         .context("Failed to compute hash of WASM file")?;
     println!("done.");
+
+    let integrity_pass = computed_hash == manifest.hash;
+
+    if integrity_pass {
+        println!("       ✅ PASS — Hash matches.");
+        println!("          Hash: {}", computed_hash);
+    } else {
+        println!("       ❌ FAIL — Hash mismatch!");
+        println!("          Expected (manifest): {}", manifest.hash);
+        println!("          Computed (file):      {}", computed_hash);
+        all_passed = false;
+    }
     println!();
 
-    // Compare hashes
-    let expected_hash = &manifest.hash;
+    // ── Check 2: Authenticity (Ed25519 signature) — Phase 2 only ─────────────
+    if has_signature {
+        print!("  [2/2] Verifying Ed25519 signature... ");
+        let sig_hex = manifest.signature.as_deref().unwrap();
+        let pk_hex = manifest.signer_public_key.as_deref().unwrap_or_default();
 
-    if computed_hash == *expected_hash {
-        println!("  ┌─────────────────────────────────────────────────────────┐");
-        println!("  │  ✅  PASS: Hash matches — WASM module integrity        │");
-        println!("  │            confirmed.                                   │");
-        println!("  └─────────────────────────────────────────────────────────┘");
+        match verify_manifest_signature(&manifest.hash, sig_hex, pk_hex) {
+            Ok(true) => {
+                println!("done.");
+                println!("       ✅ PASS — Signature valid.");
+                println!("          Signer key: {}...{}", &pk_hex[..8], &pk_hex[pk_hex.len().saturating_sub(8)..]);
+            }
+            Ok(false) => {
+                println!("done.");
+                println!("       ❌ FAIL — Signature INVALID!");
+                println!("          The manifest may have been tampered with after signing.");
+                all_passed = false;
+            }
+            Err(e) => {
+                println!("error.");
+                println!("       ❌ ERROR — Could not verify signature: {}", e);
+                all_passed = false;
+            }
+        }
         println!();
-        println!("  Hash: {}", computed_hash);
+    }
+
+    // ── Summary ───────────────────────────────────────────────────────────────
+    if all_passed {
+        println!("  ┌─────────────────────────────────────────────────────────┐");
+        if has_signature {
+            println!("  │  ✅  PASS: Hash matches AND signature is valid.        │");
+            println!("  │       Integrity confirmed. Authenticity confirmed.     │");
+        } else {
+            println!("  │  ✅  PASS: Hash matches — WASM module integrity        │");
+            println!("  │       confirmed. (No signature — authenticity not      │");
+            println!("  │       checked. Use `keygen` + `hash-gen --signing-key` │");
+            println!("  │       to add Phase 2 authenticity verification.)       │");
+        }
+        println!("  └─────────────────────────────────────────────────────────┘");
         println!();
         println!("  Build metadata from manifest:");
         println!("    Toolchain:  {}", manifest.rust_toolchain_version);
@@ -76,16 +128,10 @@ fn main() -> Result<()> {
         println!();
     } else {
         println!("  ┌─────────────────────────────────────────────────────────┐");
-        println!("  │  ❌  FAIL: Hash mismatch — module may have been        │");
-        println!("  │            altered or corrupted.                        │");
+        println!("  │  ❌  FAIL: One or more checks failed.                   │");
+        println!("  │       Do NOT load or execute this module.               │");
         println!("  └─────────────────────────────────────────────────────────┘");
         println!();
-        println!("  Expected (from manifest): {}", expected_hash);
-        println!("  Computed (from file):     {}", computed_hash);
-        println!();
-        println!("  ⚠  Do NOT load or execute this module.");
-        println!();
-
         process::exit(1);
     }
 
